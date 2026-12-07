@@ -352,7 +352,8 @@ def run_setup(conf, col=True):
     print("List your projects in the order you want them shown, one per line.")
     print("To show a project's prompts and memory, add its folder: "
           + c("Chrono = ~/code/chrono", BOLD, col))
-    print("Press Enter on an empty line when you're done. Type none for no projects.")
+    print("When you're done, type " + c("done", BOLD, col) + " (or just press Enter on an empty line).")
+    print("Type none for no projects.")
     print(c("(Folder paths show up here, so don't record this screen.)", DIM, col))
     if current:
         print("\nYour current list. Type a number to reuse that entry in a new spot:")
@@ -364,8 +365,9 @@ def run_setup(conf, col=True):
     try:
         cleared = False
         while True:
-            line = input(f"  {len(new) + 1}. ")
-            if not line.strip():
+            hint = c("  (Enter or done to finish)", DIM, col) if new else ""
+            line = input(f"  {len(new) + 1}.{hint} ")
+            if not line.strip() or line.strip().lower() in ("done", "q", "quit", "exit"):
                 break
             if line.strip().lower() == "none" and not new:
                 cleared = True
