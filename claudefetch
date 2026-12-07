@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """claudefetch - neofetch-style stats for your local Claude Code install.
 
-Reads only local files (~/.claude.json and ~/.claude/projects/**/*.jsonl).
+Reads only local files: ~/.claude.json, ~/.claude/projects/** (transcripts and
+memory), and the CLAUDE.md files in your project folders.
 Never reads credentials, never touches the network.
+
+By default the output is safe to screenshot or post: no username, hostname,
+real name, email, full paths, or memory text, and anything that looks like an
+email address or API token is redacted. Pass --full to show everything.
 """
 import argparse
 import collections
@@ -90,6 +95,118 @@ def claude_version():
         return None
 
 
+# ---------- privacy ----------
+
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+SECRET_RE = re.compile(
+    r"\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_\w{8,}"
+    r"|xox[abpr]-[\w-]{8,}|AKIA[0-9A-Z]{12,}|AIza[\w-]{20,})")
+
+
+def make_scrubber(safe, keep=None):
+    """Redact things that identify you. In --full mode only hides $HOME."""
+    user = getpass.getuser()
+    host = socket.gethostname()
+    words = {w for w in (user, host, host.split(".")[0]) if w and len(w) >= 3}
+    if keep:
+        words = {w for w in words if w.lower() != keep.lower()}
+    word_re = None
+    if words:
+        alts = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+        word_re = re.compile(r"\b(" + alts + r")\b", re.I)
+
+    def scrub(s):
+        if not s:
+            return s
+        s = s.replace(HOME, "~")
+        if safe:
+            s = EMAIL_RE.sub("[email]", s)
+            s = SECRET_RE.sub("[secret]", s)
+            if word_re:
+                s = word_re.sub("[redacted]", s)
+        return s
+    return scrub
+
+
+# ---------- memory ----------
+
+MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
+BULLET_RE = re.compile(r"^\s*[-*+]\s+(\[[ xX]\]\s+)?")
+
+
+def encode_project(path):
+    # how Claude Code names a project's folder under ~/.claude/projects
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def read_text(path, limit=200_000):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return None
+
+
+def strip_frontmatter(text):
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            return text[end + 4:]
+    return text
+
+
+def first_note(text):
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith(("#", "---", "<!--", "```", "|")):
+            continue
+        s = BULLET_RE.sub("", s)
+        s = MD_LINK_RE.sub(r"\1", s).replace("**", "").replace("`", "").strip()
+        if s:
+            return s
+    return None
+
+
+def project_memory(cwd, folder=None):
+    """Claude Code auto memory (~/.claude/projects/<proj>/memory/*.md)
+    plus the project's CLAUDE.md files."""
+    mem = {"files": 0, "notes": 0, "claude_md": [], "first": None}
+    mdir = None
+    for f in (encode_project(cwd) if cwd else None, folder):
+        if f and os.path.isdir(os.path.join(CLAUDE_DIR, "projects", f, "memory")):
+            mdir = os.path.join(CLAUDE_DIR, "projects", f, "memory")
+            break
+    paths = sorted(glob.glob(os.path.join(mdir, "*.md")) if mdir else [],
+                   key=lambda p: (os.path.basename(p) != "MEMORY.md", p))
+    for path in paths:
+        text = read_text(path)
+        if text is None:
+            continue
+        text = strip_frontmatter(text)
+        mem["files"] += 1
+        index = os.path.basename(path) == "MEMORY.md"
+        for line in text.splitlines():
+            if not BULLET_RE.match(line) or not line.strip(" -*+"):
+                continue
+            # MEMORY.md lines that just point at a topic file aren't notes
+            if index and any(t.endswith(".md") for _, t in MD_LINK_RE.findall(line)):
+                continue
+            mem["notes"] += 1
+        if not mem["first"]:
+            mem["first"] = first_note(text)
+    if cwd and os.path.isdir(cwd):
+        for rel in ("CLAUDE.md", os.path.join(".claude", "CLAUDE.md"), "CLAUDE.local.md"):
+            path = os.path.join(cwd, rel)
+            if os.path.isfile(path):
+                mem["claude_md"].append(os.path.basename(path))
+                if not mem["first"]:
+                    text = read_text(path)
+                    if text:
+                        mem["first"] = first_note(strip_frontmatter(text))
+    mem["claude_md"] = sorted(set(mem["claude_md"]))
+    return mem
+
+
 def scan_transcripts():
     stats = {
         "models": collections.Counter(),
@@ -98,6 +215,7 @@ def scan_transcripts():
         "sessions": set(),
         "projects": collections.Counter(),
         "project_last": {},
+        "project_dir": {},
         "days": collections.Counter(),
         "hours": collections.Counter(),
         "user_msgs": 0,
@@ -105,10 +223,11 @@ def scan_transcripts():
         "in_tok": 0, "out_tok": 0, "cache_read": 0, "cache_write": 0,
         "first": None, "last": None,
     }
-    files = glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", "**", "*.jsonl"),
-                      recursive=True)
+    root = os.path.join(CLAUDE_DIR, "projects")
+    files = glob.glob(os.path.join(root, "*", "**", "*.jsonl"), recursive=True)
     seen_req = set()
     for path in files:
+        folder = os.path.relpath(path, root).split(os.sep)[0]
         try:
             fh = open(path, errors="replace")
         except OSError:
@@ -126,6 +245,8 @@ def scan_transcripts():
                 if sid:
                     stats["sessions"].add(sid)
                 cwd = o.get("cwd")
+                if cwd:
+                    stats["project_dir"].setdefault(cwd, folder)
                 ts = o.get("timestamp")
                 if ts:
                     try:
@@ -202,9 +323,13 @@ def build_info(args):
     acct = cfg.get("oauthAccount") or {}
     st = scan_transcripts()
     col = not args.no_color
+    safe = not args.full
+    scrub = make_scrubber(safe, keep=args.handle)
 
-    user = getpass.getuser()
-    host = socket.gethostname()
+    if safe:
+        user, host = (args.handle or "you"), "claude"
+    else:
+        user, host = getpass.getuser(), socket.gethostname()
     title = f"{c(user, ORANGE + BOLD, col)}@{c(host, ORANGE + BOLD, col)}"
     lines = [title, "-" * len(f"{user}@{host}")]
 
@@ -212,10 +337,12 @@ def build_info(args):
         if v not in (None, "", 0):
             lines.append(f"{c(k, ORANGE + BOLD, col)}: {v}")
 
-    name = acct.get("displayName") or acct.get("fullName")
-    kv("Claude User", name)
-    if args.show_email:
-        kv("Email", acct.get("emailAddress"))
+    if safe:
+        kv("Claude User", args.handle)
+    else:
+        kv("Claude User", acct.get("displayName") or acct.get("fullName"))
+        if args.show_email:
+            kv("Email", acct.get("emailAddress"))
     plan = acct.get("organizationType") or acct.get("billingType")
     if plan:
         plan = plan.replace("claude_", "").replace("_", " ").title()
@@ -247,6 +374,14 @@ def build_info(args):
         kv("Fav Tool", f"{t} ({n} calls)")
     known = set(st["projects"]) | set((cfg.get("projects") or {}).keys())
     kv("Projects", len(known))
+    mems = {p: project_memory(p, st["project_dir"].get(p)) for p in known}
+    st["memory"] = mems
+    notes = sum(m["notes"] for m in mems.values())
+    with_mem = sum(1 for m in mems.values() if m["files"] or m["claude_md"])
+    has_global = os.path.isfile(os.path.join(CLAUDE_DIR, "CLAUDE.md"))
+    if notes or with_mem or has_global:
+        mtxt = f"{notes} note{'s' if notes != 1 else ''} in {with_mem} project{'s' if with_mem != 1 else ''}"
+        kv("Memory", mtxt + (" + global CLAUDE.md" if has_global else ""))
     if st["hours"]:
         h, _ = st["hours"].most_common(1)[0]
         kv("Peak Hour", f"{h:02d}:00")
@@ -270,7 +405,10 @@ def build_info(args):
         ranked = [p for p, _ in st["projects"].most_common()]
         ranked += sorted(p for p in known if p not in st["projects"])
         for p in ranked[:args.projects]:
-            name = p.replace(HOME, "~") or "~"
+            if safe:
+                name = os.path.basename(p.rstrip("/\\")) or "~"
+            else:
+                name = p.replace(HOME, "~") or "~"
             if len(name) > 28:
                 name = "…" + name[-27:]
             n = st["projects"].get(p, 0)
@@ -282,13 +420,29 @@ def build_info(args):
                     last = last[:10]
             meta = f"{n} prompt{'s' if n != 1 else ''}" + (f", last {last}" if last else "")
             lines.append(f"  {c('>', ORANGE, col)} {name:<28} {c(meta, DIM, col)}")
+            m = mems.get(p) or {}
+            bits = []
+            if m.get("notes"):
+                bits.append(f"{m['notes']} memory note{'s' if m['notes'] != 1 else ''}")
+            elif m.get("files"):
+                bits.append(f"{m['files']} memory file{'s' if m['files'] != 1 else ''}")
+            bits += m.get("claude_md", [])
+            if bits:
+                lines.append(f"    {c('mem', ORANGE, col)} {c(' · '.join(bits), DIM, col)}")
+            if not safe and m.get("first"):
+                note = m["first"]
+                if len(note) > 54:
+                    note = note[:53] + "…"
+                lines.append(f"        {c('“' + note + '”', DIM, col)}")
         if len(ranked) > args.projects:
             lines.append(c(f"    ...and {len(ranked) - args.projects} more", DIM, col))
 
     if col:
         lines.append("")
         lines.append("".join(f"\033[4{i}m   " for i in range(8)) + RESET)
-    return lines, st
+    # title stays as chosen; everything else gets a privacy pass
+    lines = lines[:2] + [scrub(l) for l in lines[2:]]
+    return lines, st, scrub
 
 
 def main():
@@ -298,7 +452,13 @@ def main():
     ap.add_argument("--short", action="store_true", help="skip model breakdown")
     ap.add_argument("--projects", type=int, default=5, metavar="N",
                     help="how many projects to list (default 5)")
-    ap.add_argument("--show-email", action="store_true", help="include account email")
+    ap.add_argument("--handle", metavar="NAME",
+                    help="name to show in the title, e.g. your TikTok handle")
+    ap.add_argument("--full", action="store_true",
+                    help="show everything: user@host, real name, full paths, "
+                         "memory text (NOT safe to post)")
+    ap.add_argument("--show-email", action="store_true",
+                    help="include account email (only with --full)")
     ap.add_argument("--json", action="store_true", help="dump raw stats as JSON")
     args = ap.parse_args()
     if not sys.stdout.isatty():
@@ -307,14 +467,32 @@ def main():
     if not os.path.isdir(CLAUDE_DIR):
         sys.exit(f"claudefetch: no Claude Code data found at {CLAUDE_DIR}")
 
-    lines, st = build_info(args)
+    lines, st, scrub = build_info(args)
 
     if args.json:
+        safe = not args.full
+
+        def key(p):
+            return scrub(os.path.basename(p.rstrip("/\\")) or "~") if safe else p
+
+        projects = collections.Counter()
+        for p, n in st["projects"].items():
+            projects[key(p)] += n
+        memory = {}
+        for p, m in st.get("memory", {}).items():
+            if not (m["files"] or m["claude_md"]):
+                continue
+            entry = {"notes": m["notes"], "files": m["files"], "claude_md": m["claude_md"]}
+            if not safe:
+                entry["first_note"] = m["first"]
+            memory[key(p)] = entry
         out = {
-            "models": dict(st["models"]), "tools": dict(st["tools"]),
+            "models": dict(st["models"]),
+            "tools": {scrub(k): v for k, v in st["tools"].items()},
             "sessions": len(st["sessions"]), "prompts": st["user_msgs"],
             "replies": st["assistant_msgs"],
-            "projects": dict(st["projects"]),
+            "projects": dict(projects),
+            "memory": memory,
             "tokens": {"input": st["in_tok"], "output": st["out_tok"],
                        "cache_read": st["cache_read"], "cache_write": st["cache_write"]},
         }
