@@ -319,35 +319,18 @@ def bar(frac, width=16):
     return "█" * full + "░" * (width - full)
 
 
-# ---------- first-run setup ----------
+# ---------- your project list ----------
 
-def ranked_projects(st, cfg):
-    known = set(st["projects"]) | set((cfg.get("projects") or {}).keys())
-    ranked = [p for p, _ in st["projects"].most_common()]
-    return ranked + sorted(p for p in known if p not in st["projects"])
-
-
-def parse_picks(text, count):
-    text = text.strip().lower()
-    if text == "all":
-        return list(range(count))
-    if text == "none":
-        return []
-    picks = []
-    for tok in re.split(r"[,\s]+", text):
-        if not tok:
-            continue
-        a, _, b = tok.partition("-")
-        try:
-            lo, hi = int(a), int(b or a)
-        except ValueError:
-            raise ValueError(f"not a number: {tok}")
-        for i in range(lo, hi + 1):
-            if not 1 <= i <= count:
-                raise ValueError(f"no project #{i}")
-            if i - 1 not in picks:
-                picks.append(i - 1)
-    return picks
+def parse_project_line(line, current):
+    """'Chrono', 'Chrono = ~/code/chrono', or a number to reuse an entry."""
+    s = line.strip()
+    if s.isdigit() and current and 1 <= int(s) <= len(current):
+        return dict(current[int(s) - 1])
+    name, sep, path = s.partition("=")
+    entry = {"name": name.strip()}
+    if sep and path.strip():
+        entry["path"] = os.path.abspath(os.path.expanduser(path.strip()))
+    return entry if entry["name"] else None
 
 
 def save_config(conf):
@@ -359,46 +342,49 @@ def save_config(conf):
     os.replace(tmp, CONFIG_FILE)
 
 
-def run_setup(st, cfg, conf, col=True):
-    """Ask which projects to show (and what to call them) and save it."""
-    ranked = ranked_projects(st, cfg)[:40]
+def run_setup(conf, col=True):
+    """Ask for your projects (in order) and handle, then save them."""
     conf = dict(conf)
+    current = [e for e in (conf.get("projects") or [])
+               if isinstance(e, dict) and e.get("name")]
+    new = []
     print(c("\nclaudefetch setup", ORANGE + BOLD, col))
-    print("Pick the projects to show. Everything else stays hidden, so it's "
-          "safe to post.")
-    print(c("(This screen shows full folder paths, so don't record it.)\n", DIM, col))
+    print("List your projects in the order you want them shown, one per line.")
+    print("To show a project's prompts and memory, add its folder: "
+          + c("Chrono = ~/code/chrono", BOLD, col))
+    print("Press Enter on an empty line when you're done. Type none for no projects.")
+    print(c("(Folder paths show up here, so don't record this screen.)", DIM, col))
+    if current:
+        print("\nYour current list. Type a number to reuse that entry in a new spot:")
+        for i, e in enumerate(current, 1):
+            where = c("  = " + e["path"].replace(HOME, "~"), DIM, col) if e.get("path") else ""
+            print(f"  {c(str(i).rjust(2), ORANGE, col)}) {e['name']}{where}")
+        print(c("Press Enter right away to keep it as it is.", DIM, col))
+    print()
     try:
-        if ranked:
-            for i, p in enumerate(ranked, 1):
-                n = st["projects"].get(p, 0)
-                meta = c(f"{n} prompt{'s' if n != 1 else ''}", DIM, col)
-                print(f"  {c(str(i).rjust(2), ORANGE, col)}) {p.replace(HOME, '~'):<40} {meta}")
-            default = list(range(min(5, len(ranked))))
-            while True:
-                try:
-                    raw = input(f"\nShow which? (e.g. 1 3 5-7, all, none) "
-                                f"[Enter = top {len(default)}]: ")
-                    picks = parse_picks(raw, len(ranked)) if raw.strip() else default
-                    break
-                except ValueError as e:
-                    print(f"  {e}, try again")
-            chosen = []
-            if picks:
-                print("\nName each one as it should appear (Enter keeps the folder name):")
-            for i in picks:
-                p = ranked[i]
-                base = os.path.basename(p.rstrip("/\\")) or "~"
-                name = input(f"  {p.replace(HOME, '~')} [{base}]: ").strip() or base
-                chosen.append({"path": p, "name": name})
-            conf["projects"] = chosen
+        cleared = False
+        while True:
+            line = input(f"  {len(new) + 1}. ")
+            if not line.strip():
+                break
+            if line.strip().lower() == "none" and not new:
+                cleared = True
+                break
+            entry = parse_project_line(line, current)
+            if not entry:
+                continue
+            if entry.get("path") and not os.path.isdir(entry["path"]):
+                print(c(f"     no folder at {entry['path'].replace(HOME, '~')}, "
+                        f"saved anyway", DIM, col))
+            new.append(entry)
+        conf["projects"] = new if (new or cleared) else current
         cur = conf.get("handle") or "you"
         handle = input(f"\nHandle for the title, e.g. your TikTok name [{cur}]: ").strip()
         if handle:
             conf["handle"] = handle.lstrip("@")
     except EOFError:
         print()
-        conf.setdefault("projects", [{"path": p, "name": os.path.basename(p.rstrip("/\\")) or "~"}
-                                     for p in ranked[:5]])
+        conf["projects"] = new or current
     except KeyboardInterrupt:
         print("\nsetup cancelled, nothing saved")
         sys.exit(130)
@@ -409,6 +395,29 @@ def run_setup(st, cfg, conf, col=True):
     except OSError as e:
         print(f"claudefetch: couldn't save config: {e}", file=sys.stderr)
     return conf
+
+
+def project_stats(st, entry):
+    """Prompts, last-active date, and memory for one listed project."""
+    root = entry.get("path")
+    out = {"prompts": 0, "last": None, "memory": None}
+    if not root:
+        return out
+    prefix = root.rstrip(os.sep) + os.sep
+    for cwd, n in st["projects"].items():
+        if cwd == root or cwd.startswith(prefix):
+            out["prompts"] += n
+            ts = st["project_last"].get(cwd)
+            if ts and (not out["last"] or ts > out["last"]):
+                out["last"] = ts
+    if out["last"]:
+        try:
+            out["last"] = (dt.datetime.fromisoformat(out["last"].replace("Z", "+00:00"))
+                           .astimezone().strftime("%Y-%m-%d"))
+        except ValueError:
+            out["last"] = out["last"][:10]
+    out["memory"] = project_memory(root, st["project_dir"].get(root))
+    return out
 
 
 def build_info(args, st, cfg, conf):
@@ -465,22 +474,15 @@ def build_info(args, st, cfg, conf):
     if st["tools"]:
         t, n = st["tools"].most_common(1)[0]
         kv("Fav Tool", f"{t} ({n} calls)")
-    known = set(st["projects"]) | set((cfg.get("projects") or {}).keys())
-    kv("Projects", len(known))
-    picked = conf.get("projects") if isinstance(conf.get("projects"), list) else None
-    if picked is not None:
-        entries = [(e["path"], e.get("name")) for e in picked
-                   if isinstance(e, dict) and e.get("path")]
-    else:
-        entries = [(p, None) for p in ranked_projects(st, cfg)]
-    limit = args.projects if args.projects is not None else (
-        len(entries) if picked is not None else 5)
-    st["picked"] = picked is not None and {p: n for p, n in entries}
-    mems = {p: project_memory(p, st["project_dir"].get(p))
-            for p in known | {p for p, _ in entries}}
-    st["memory"] = mems
-    notes = sum(m["notes"] for m in mems.values())
-    with_mem = sum(1 for m in mems.values() if m["files"] or m["claude_md"])
+    projects = [e for e in (conf.get("projects") or [])
+                if isinstance(e, dict) and e.get("name")]
+    for e in projects:
+        e["_stats"] = project_stats(st, e)
+    st["listed"] = projects
+    kv("Projects", len(projects))
+    mems = [e["_stats"]["memory"] for e in projects if e["_stats"]["memory"]]
+    notes = sum(m["notes"] for m in mems)
+    with_mem = sum(1 for m in mems if m["files"] or m["claude_md"])
     has_global = os.path.isfile(os.path.join(CLAUDE_DIR, "CLAUDE.md"))
     if notes or with_mem or has_global:
         mtxt = f"{notes} note{'s' if notes != 1 else ''} in {with_mem} project{'s' if with_mem != 1 else ''}"
@@ -502,28 +504,21 @@ def build_info(args, st, cfg, conf):
         for m, n in st["models"].most_common(5):
             lines.append(f"{pretty_model(m):<12} {c(bar(n / tot), ORANGE, col)} {100*n/tot:4.1f}%")
 
-    if entries and limit > 0 and not args.short:
+    limit = args.projects if args.projects is not None else len(projects)
+    if projects and limit > 0 and not args.short:
         lines.append("")
         lines.append(c("Your Projects", ORANGE + BOLD, col))
-        for p, custom in entries[:limit]:
-            if custom:
-                name = custom
-            elif safe:
-                name = os.path.basename(p.rstrip("/\\")) or "~"
-            else:
-                name = p.replace(HOME, "~") or "~"
+        for e in projects[:limit]:
+            name = e["name"]
             if len(name) > 28:
-                name = "…" + name[-27:]
-            n = st["projects"].get(p, 0)
-            last = st["project_last"].get(p)
-            if last:
-                try:
-                    last = dt.datetime.fromisoformat(last.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
-                except ValueError:
-                    last = last[:10]
-            meta = f"{n} prompt{'s' if n != 1 else ''}" + (f", last {last}" if last else "")
-            lines.append(f"  {c('>', ORANGE, col)} {name:<28} {c(meta, DIM, col)}")
-            m = mems.get(p) or {}
+                name = name[:27] + "…"
+            ps = e["_stats"]
+            meta = ""
+            if e.get("path"):
+                n = ps["prompts"]
+                meta = f"{n} prompt{'s' if n != 1 else ''}" + (f", last {ps['last']}" if ps["last"] else "")
+            lines.append(f"  {c('>', ORANGE, col)} {name:<28} {c(meta, DIM, col)}".rstrip())
+            m = ps["memory"] or {}
             bits = []
             if m.get("notes"):
                 bits.append(f"{m['notes']} memory note{'s' if m['notes'] != 1 else ''}")
@@ -537,8 +532,8 @@ def build_info(args, st, cfg, conf):
                 if len(note) > 54:
                     note = note[:53] + "…"
                 lines.append(f"        {c('“' + note + '”', DIM, col)}")
-        if len(entries) > limit:
-            lines.append(c(f"    ...and {len(entries) - limit} more", DIM, col))
+        if len(projects) > limit:
+            lines.append(c(f"    ...and {len(projects) - limit} more", DIM, col))
 
     if col:
         lines.append("")
@@ -554,10 +549,9 @@ def main():
     ap.add_argument("--no-logo", action="store_true", help="hide the logo")
     ap.add_argument("--short", action="store_true", help="skip model breakdown")
     ap.add_argument("--projects", type=int, default=None, metavar="N",
-                    help="how many projects to list (default: the ones you "
-                         "picked in setup, or 5)")
+                    help="how many of your projects to list (default: all)")
     ap.add_argument("--setup", action="store_true",
-                    help="pick which projects to show and your handle "
+                    help="list your projects (in order) and set your handle "
                          "(runs automatically the first time)")
     ap.add_argument("--handle", metavar="NAME",
                     help="name to show in the title, e.g. your TikTok handle")
@@ -584,42 +578,32 @@ def main():
     if args.setup or (first_run and interactive and not args.json):
         if not interactive:
             sys.exit("claudefetch: --setup needs an interactive terminal")
-        conf = run_setup(st, cfg, conf, col=not args.no_color)
+        conf = run_setup(conf, col=not args.no_color)
 
     lines, st, scrub = build_info(args, st, cfg, conf)
 
     if args.json:
         safe = not args.full
-        picked = st.get("picked")
-
-        def key(p):
-            if picked and p in picked:
-                return scrub(picked[p] or os.path.basename(p.rstrip("/\\")) or "~")
-            return scrub(os.path.basename(p.rstrip("/\\")) or "~") if safe else p
-
-        def shown(p):
-            # in safe mode, projects you didn't pick in setup stay out
-            return not (safe and picked is not False and picked is not None and p not in picked)
-
-        projects = collections.Counter()
-        for p, n in st["projects"].items():
-            if shown(p):
-                projects[key(p)] += n
-        memory = {}
-        for p, m in st.get("memory", {}).items():
-            if not (m["files"] or m["claude_md"]) or not shown(p):
-                continue
-            entry = {"notes": m["notes"], "files": m["files"], "claude_md": m["claude_md"]}
-            if not safe:
-                entry["first_note"] = m["first"]
-            memory[key(p)] = entry
+        projects = []
+        for e in st.get("listed", []):
+            ps, m = e["_stats"], e["_stats"]["memory"]
+            item = {"name": scrub(e["name"])}
+            if e.get("path"):
+                item.update(prompts=ps["prompts"], last=ps["last"])
+                if not safe:
+                    item["path"] = e["path"]
+            if m and (m["files"] or m["claude_md"]):
+                item["memory"] = {"notes": m["notes"], "files": m["files"],
+                                  "claude_md": m["claude_md"]}
+                if not safe:
+                    item["memory"]["first_note"] = m["first"]
+            projects.append(item)
         out = {
             "models": dict(st["models"]),
             "tools": {scrub(k): v for k, v in st["tools"].items()},
             "sessions": len(st["sessions"]), "prompts": st["user_msgs"],
             "replies": st["assistant_msgs"],
-            "projects": dict(projects),
-            "memory": memory,
+            "projects": projects,
             "tokens": {"input": st["in_tok"], "output": st["out_tok"],
                        "cache_read": st["cache_read"], "cache_write": st["cache_write"]},
         }

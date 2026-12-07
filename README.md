@@ -6,28 +6,35 @@ A neofetch-style system info tool for **Claude Code**. It reads your local Claud
 - your Claude Code version and install method
 - **your most used model**, plus a usage breakdown by model
 - sessions, prompts, replies, and token totals (including cache)
-- **your projects**, with prompt counts and when you last worked in each
+- **your projects**, listed in your own order, with prompt counts and when you last worked in each
 - **project memory**: Claude Code's auto-memory notes (`~/.claude/projects/<project>/memory/`) and each project's `CLAUDE.md`
 - your favorite tool, peak hour, busiest day, and streak
 
 It runs entirely offline. It only reads `~/.claude.json`, the transcripts and memory in `~/.claude/projects/`, and the `CLAUDE.md` files in your project folders. It **never** opens `.credentials.json`.
 
-## First run
+## Your projects
 
-The first time you run `claudefetch` in a terminal, it lists the projects it found and asks:
+claudefetch doesn't go looking for your projects: you list the ones you want, in the order you want. The first time you run it in a terminal, it asks you to type them one per line:
 
-1. which ones to show (`1 3 5-7`, `all`, `none`, or Enter for your top 5)
-2. what to call each one (Enter keeps the folder name, so `~/clients/acme/app` can show up as `Secret App`)
-3. your handle for the title (e.g. your TikTok name)
+```
+  1. Ridgeline
+  2. Chrono = ~/code/chrono
+  3. Secret App = ~/clients/acme/app
+  4.
+```
 
-Projects you don't pick never show up, not even in `--json`. Your choices are saved to `~/.config/claudefetch/config.json`; run `claudefetch --setup` any time to change them.
+- the name is what shows in the fetch, so it can be anything
+- `= folder` is optional: add it and that project also shows its prompt count, last-active date, and memory
+- press Enter on an empty line to finish, then set your handle for the title
+
+To change the list or its order, run `claudefetch --setup`. Your current list is shown numbered; type a number to reuse that entry in a new spot (e.g. `3`, `1`, `2` reorders three projects). The list is saved in `~/.config/claudefetch/config.json` if you'd rather edit it by hand.
 
 ## Safe to post
 
 The default output is made for screenshots, streams, and TikToks:
 
 - the title is `you@claude` (or `yourhandle@claude` with `--handle`), not your username and hostname
-- no real name, no email, no full paths: projects show only the names you picked (or their folder name)
+- no real name, no email, no full paths: projects show only the names you typed
 - memory shows as note counts, never the note text
 - anything that still looks like an email address, API token, your username, or your hostname is redacted
 
@@ -50,8 +57,8 @@ claudefetch               # the fetch, safe to post
 claudefetch --handle rxvy # put your handle in the title
 claudefetch --full        # everything, incl. memory text (private!)
 claudefetch --short       # skip the model + project lists
-claudefetch --setup       # re-pick projects, names, and handle
-claudefetch --projects 10 # list more projects
+claudefetch --setup       # edit or reorder your project list and handle
+claudefetch --projects 3  # only list your first 3 projects
 claudefetch --no-logo     # info only
 claudefetch --no-color
 claudefetch --full --show-email  # include account email
