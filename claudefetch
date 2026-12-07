@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""claudefetch - neofetch-style stats for your local Claude Code install.
+
+Reads only local files (~/.claude.json and ~/.claude/projects/**/*.jsonl).
+Never reads credentials, never touches the network.
+"""
+import argparse
+import collections
+import datetime as dt
+import getpass
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR", os.path.join(HOME, ".claude"))
+CLAUDE_JSON = os.path.join(HOME, ".claude.json")
+
+LOGO = """
+
+        ▄▄      █
+         ██    ▄██     ▄█▀
+         ▀██▄  ███   ▄██▀
+          ▀███▄███  ███▀
+     ▀██▄▄▄▀██████████▀▄▄▄██▀
+       ▀█████████████████▀▀
+         ███████████████▄▄
+ ▄▄▄████████████████████████████
+    ▀▀▀▀▀▀███████████████▀
+       ▄▄█████████████████▄
+      ██▀▀▀▄██████████▄ ▀▀▀█
+           ███▀ ███▀███▄
+          ██▀   ███  ▀██▄
+         ██▀    ███    ██
+                 █      ▀▀
+                 ▀
+""".strip("\n").split("\n")
+
+ORANGE = "\033[38;2;217;119;87m"
+DIM = "\033[2m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def c(text, color, enabled):
+    return f"{color}{text}{RESET}" if enabled else text
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def human(n):
+    for unit in ("", "K", "M", "B", "T"):
+        if abs(n) < 1000:
+            return f"{n:.0f}{unit}" if unit == "" else f"{n:.1f}{unit}"
+        n /= 1000
+    return f"{n:.1f}P"
+
+
+def pretty_model(m):
+    # claude-opus-5-5 -> Opus 5.5 ; claude-3-5-sonnet-20241022 -> Sonnet 3.5
+    if not m:
+        return "unknown"
+    s = re.sub(r"-\d{8}$", "", m.replace("claude-", ""))
+    parts = s.split("-")
+    names = [p for p in parts if p.isalpha()]
+    nums = [p for p in parts if p.isdigit()]
+    if names:
+        return f"{' '.join(n.capitalize() for n in names)} {'.'.join(nums)}".strip()
+    return m
+
+
+def claude_version():
+    try:
+        out = subprocess.run(["claude", "--version"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        return out.split()[0] if out else None
+    except Exception:
+        return None
+
+
+def scan_transcripts():
+    stats = {
+        "models": collections.Counter(),
+        "model_tokens": collections.Counter(),
+        "tools": collections.Counter(),
+        "sessions": set(),
+        "projects": collections.Counter(),
+        "project_last": {},
+        "days": collections.Counter(),
+        "hours": collections.Counter(),
+        "user_msgs": 0,
+        "assistant_msgs": 0,
+        "in_tok": 0, "out_tok": 0, "cache_read": 0, "cache_write": 0,
+        "first": None, "last": None,
+    }
+    files = glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", "**", "*.jsonl"),
+                      recursive=True)
+    seen_req = set()
+    for path in files:
+        try:
+            fh = open(path, errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                t = o.get("type")
+                if t not in ("user", "assistant"):
+                    continue
+                sid = o.get("sessionId")
+                if sid:
+                    stats["sessions"].add(sid)
+                cwd = o.get("cwd")
+                ts = o.get("timestamp")
+                if ts:
+                    try:
+                        d = dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+                        stats["days"][d.date()] += 1
+                        stats["hours"][d.hour] += 1
+                        if not stats["first"] or d < stats["first"]:
+                            stats["first"] = d
+                        if not stats["last"] or d > stats["last"]:
+                            stats["last"] = d
+                    except ValueError:
+                        pass
+                msg = o.get("message") or {}
+                if t == "user":
+                    if isinstance(msg.get("content"), str) and not o.get("isMeta"):
+                        stats["user_msgs"] += 1
+                        if cwd:
+                            stats["projects"][cwd] += 1
+                            if ts and (cwd not in stats["project_last"] or ts > stats["project_last"][cwd]):
+                                stats["project_last"][cwd] = ts
+                    continue
+                # assistant: one API response may span several lines; count once
+                rid = o.get("requestId") or msg.get("id")
+                content = msg.get("content") or []
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            stats["tools"][block.get("name", "?")] += 1
+                if rid in seen_req:
+                    continue
+                seen_req.add(rid)
+                model = msg.get("model")
+                if not model or model == "<synthetic>":
+                    continue
+                stats["assistant_msgs"] += 1
+                stats["models"][model] += 1
+                u = msg.get("usage") or {}
+                i, out = u.get("input_tokens", 0) or 0, u.get("output_tokens", 0) or 0
+                cr = u.get("cache_read_input_tokens", 0) or 0
+                cw = u.get("cache_creation_input_tokens", 0) or 0
+                stats["in_tok"] += i
+                stats["out_tok"] += out
+                stats["cache_read"] += cr
+                stats["cache_write"] += cw
+                stats["model_tokens"][model] += i + out + cr + cw
+    return stats
+
+
+def streak(days):
+    if not days:
+        return 0, 0
+    ds = sorted(days)
+    best = cur = 1
+    for a, b in zip(ds, ds[1:]):
+        cur = cur + 1 if (b - a).days == 1 else 1
+        best = max(best, cur)
+    # current streak ending today or yesterday
+    today = dt.date.today()
+    s, d = 0, today if today in days else today - dt.timedelta(days=1)
+    while d in days:
+        s += 1
+        d -= dt.timedelta(days=1)
+    return s, best
+
+
+def bar(frac, width=16):
+    full = int(round(frac * width))
+    return "█" * full + "░" * (width - full)
+
+
+def build_info(args):
+    cfg = load_json(CLAUDE_JSON)
+    settings = load_json(os.path.join(CLAUDE_DIR, "settings.json"))
+    acct = cfg.get("oauthAccount") or {}
+    st = scan_transcripts()
+    col = not args.no_color
+
+    user = getpass.getuser()
+    host = socket.gethostname()
+    title = f"{c(user, ORANGE + BOLD, col)}@{c(host, ORANGE + BOLD, col)}"
+    lines = [title, "-" * len(f"{user}@{host}")]
+
+    def kv(k, v):
+        if v not in (None, "", 0):
+            lines.append(f"{c(k, ORANGE + BOLD, col)}: {v}")
+
+    name = acct.get("displayName") or acct.get("fullName")
+    kv("Claude User", name)
+    if args.show_email:
+        kv("Email", acct.get("emailAddress"))
+    plan = acct.get("organizationType") or acct.get("billingType")
+    if plan:
+        plan = plan.replace("claude_", "").replace("_", " ").title()
+    kv("Plan", plan)
+    kv("Role", (acct.get("organizationRole") or "").title())
+    since = acct.get("accountCreatedAt")
+    if since:
+        kv("Member Since", since[:10])
+    kv("Claude Code", claude_version())
+    kv("Install", cfg.get("installMethod"))
+    kv("Startups", cfg.get("numStartups"))
+    kv("Theme", settings.get("theme"))
+    if settings.get("model"):
+        kv("Default Model", settings.get("model"))
+
+    if st["models"]:
+        top, n = st["models"].most_common(1)[0]
+        pct = 100 * n / sum(st["models"].values())
+        kv("Most Used Model", f"{c(pretty_model(top), BOLD, col)} ({pct:.0f}% of replies)")
+    kv("Sessions", len(st["sessions"]))
+    kv("Prompts", st["user_msgs"])
+    kv("Replies", st["assistant_msgs"])
+    total = st["in_tok"] + st["out_tok"] + st["cache_read"] + st["cache_write"]
+    if total:
+        kv("Tokens", f"{human(total)} total ({human(st['out_tok'])} out, "
+                     f"{human(st['cache_read'])} cache read)")
+    if st["tools"]:
+        t, n = st["tools"].most_common(1)[0]
+        kv("Fav Tool", f"{t} ({n} calls)")
+    known = set(st["projects"]) | set((cfg.get("projects") or {}).keys())
+    kv("Projects", len(known))
+    if st["hours"]:
+        h, _ = st["hours"].most_common(1)[0]
+        kv("Peak Hour", f"{h:02d}:00")
+    if st["days"]:
+        d, n = st["days"].most_common(1)[0]
+        kv("Busiest Day", f"{d} ({n} msgs)")
+        cur, best = streak(set(st["days"]))
+        kv("Streak", f"{cur}d current / {best}d best")
+    if st["first"]:
+        kv("First Session", st["first"].strftime("%Y-%m-%d"))
+
+    if st["models"] and not args.short:
+        lines.append("")
+        tot = sum(st["models"].values())
+        for m, n in st["models"].most_common(5):
+            lines.append(f"{pretty_model(m):<12} {c(bar(n / tot), ORANGE, col)} {100*n/tot:4.1f}%")
+
+    if known and not args.short:
+        lines.append("")
+        lines.append(c("Your Projects", ORANGE + BOLD, col))
+        ranked = [p for p, _ in st["projects"].most_common()]
+        ranked += sorted(p for p in known if p not in st["projects"])
+        for p in ranked[:args.projects]:
+            name = p.replace(HOME, "~") or "~"
+            if len(name) > 28:
+                name = "…" + name[-27:]
+            n = st["projects"].get(p, 0)
+            last = st["project_last"].get(p)
+            if last:
+                try:
+                    last = dt.datetime.fromisoformat(last.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+                except ValueError:
+                    last = last[:10]
+            meta = f"{n} prompt{'s' if n != 1 else ''}" + (f", last {last}" if last else "")
+            lines.append(f"  {c('>', ORANGE, col)} {name:<28} {c(meta, DIM, col)}")
+        if len(ranked) > args.projects:
+            lines.append(c(f"    ...and {len(ranked) - args.projects} more", DIM, col))
+
+    if col:
+        lines.append("")
+        lines.append("".join(f"\033[4{i}m   " for i in range(8)) + RESET)
+    return lines, st
+
+
+def main():
+    ap = argparse.ArgumentParser(description="neofetch for Claude Code")
+    ap.add_argument("--no-color", action="store_true", help="disable colors")
+    ap.add_argument("--no-logo", action="store_true", help="hide the logo")
+    ap.add_argument("--short", action="store_true", help="skip model breakdown")
+    ap.add_argument("--projects", type=int, default=5, metavar="N",
+                    help="how many projects to list (default 5)")
+    ap.add_argument("--show-email", action="store_true", help="include account email")
+    ap.add_argument("--json", action="store_true", help="dump raw stats as JSON")
+    args = ap.parse_args()
+    if not sys.stdout.isatty():
+        args.no_color = True
+
+    if not os.path.isdir(CLAUDE_DIR):
+        sys.exit(f"claudefetch: no Claude Code data found at {CLAUDE_DIR}")
+
+    lines, st = build_info(args)
+
+    if args.json:
+        out = {
+            "models": dict(st["models"]), "tools": dict(st["tools"]),
+            "sessions": len(st["sessions"]), "prompts": st["user_msgs"],
+            "replies": st["assistant_msgs"],
+            "projects": dict(st["projects"]),
+            "tokens": {"input": st["in_tok"], "output": st["out_tok"],
+                       "cache_read": st["cache_read"], "cache_write": st["cache_write"]},
+        }
+        print(json.dumps(out, indent=2))
+        return
+
+    col = not args.no_color
+    if args.no_logo:
+        print("\n".join(lines))
+        return
+    logo = [c(l, ORANGE, col) for l in LOGO]
+    lw = max(len(l) for l in LOGO) + 3
+    width = shutil.get_terminal_size((100, 20)).columns
+    if width < lw + 40:
+        print("\n".join(lines))
+        return
+    print()
+    for i in range(max(len(logo), len(lines))):
+        left = logo[i] if i < len(logo) else ""
+        pad = lw - len(ANSI_RE.sub("", left))
+        right = lines[i] if i < len(lines) else ""
+        print(f"  {left}{' ' * pad}{right}")
+    print()
+
+
+if __name__ == "__main__":
+    main()
