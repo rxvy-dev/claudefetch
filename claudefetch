@@ -5,9 +5,8 @@ Reads only local files: ~/.claude.json, ~/.claude/projects/** (transcripts and
 memory), and the CLAUDE.md files in your project folders.
 Never reads credentials, never touches the network.
 
-By default the output is safe to screenshot or post: no username, hostname,
-real name, email, full paths, or memory text, and anything that looks like an
-email address or API token is redacted. Pass --full to show everything.
+By default the output leaves out your username, hostname, real name, email,
+full paths, and memory text. Pass --full to show everything.
 """
 import argparse
 import collections
@@ -97,37 +96,9 @@ def claude_version():
         return None
 
 
-# ---------- privacy ----------
-
-EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
-SECRET_RE = re.compile(
-    r"\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_\w{8,}"
-    r"|xox[abpr]-[\w-]{8,}|AKIA[0-9A-Z]{12,}|AIza[\w-]{20,})")
-
-
-def make_scrubber(safe, keep=None):
-    """Redact things that identify you. In --full mode only hides $HOME."""
-    user = getpass.getuser()
-    host = socket.gethostname()
-    words = {w for w in (user, host, host.split(".")[0]) if w and len(w) >= 3}
-    if keep:
-        words = {w for w in words if w.lower() != keep.lower()}
-    word_re = None
-    if words:
-        alts = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
-        word_re = re.compile(r"\b(" + alts + r")\b", re.I)
-
-    def scrub(s):
-        if not s:
-            return s
-        s = s.replace(HOME, "~")
-        if safe:
-            s = EMAIL_RE.sub("[email]", s)
-            s = SECRET_RE.sub("[secret]", s)
-            if word_re:
-                s = word_re.sub("[redacted]", s)
-        return s
-    return scrub
+def tidy(s):
+    """Show $HOME as ~ so paths stay short."""
+    return s.replace(HOME, "~") if s else s
 
 
 # ---------- memory ----------
@@ -428,7 +399,6 @@ def build_info(args, st, cfg, conf):
     col = not args.no_color
     safe = not args.full
     handle = args.handle or conf.get("handle")
-    scrub = make_scrubber(safe, keep=handle)
 
     if safe:
         user, host = (handle or "you"), "claude"
@@ -540,9 +510,8 @@ def build_info(args, st, cfg, conf):
     if col:
         lines.append("")
         lines.append("".join(f"\033[4{i}m   " for i in range(8)) + RESET)
-    # title stays as chosen; everything else gets a privacy pass
-    lines = lines[:2] + [scrub(l) for l in lines[2:]]
-    return lines, st, scrub
+    lines = lines[:2] + [tidy(l) for l in lines[2:]]
+    return lines, st
 
 
 def main():
@@ -582,14 +551,14 @@ def main():
             sys.exit("claudefetch: --setup needs an interactive terminal")
         conf = run_setup(conf, col=not args.no_color)
 
-    lines, st, scrub = build_info(args, st, cfg, conf)
+    lines, st = build_info(args, st, cfg, conf)
 
     if args.json:
         safe = not args.full
         projects = []
         for e in st.get("listed", []):
             ps, m = e["_stats"], e["_stats"]["memory"]
-            item = {"name": scrub(e["name"])}
+            item = {"name": e["name"]}
             if e.get("path"):
                 item.update(prompts=ps["prompts"], last=ps["last"])
                 if not safe:
@@ -602,7 +571,7 @@ def main():
             projects.append(item)
         out = {
             "models": dict(st["models"]),
-            "tools": {scrub(k): v for k, v in st["tools"].items()},
+            "tools": dict(st["tools"]),
             "sessions": len(st["sessions"]), "prompts": st["user_msgs"],
             "replies": st["assistant_msgs"],
             "projects": projects,

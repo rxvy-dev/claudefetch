@@ -36,7 +36,6 @@ The default output is made for screenshots, streams, and TikToks:
 - the title is `you@claude` (or `yourhandle@claude` with `--handle`), not your username and hostname
 - no real name, no email, no full paths: projects show only the names you typed
 - memory shows as note counts, never the note text
-- anything that still looks like an email address, API token, your username, or your hostname is redacted
 
 Want everything for yourself? `claudefetch --full` shows user@host, your name, full project paths, and the first memory note of each project. Don't post that one.
 
