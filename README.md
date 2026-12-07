@@ -12,12 +12,22 @@ A neofetch-style system info tool for **Claude Code**. It reads your local Claud
 
 It runs entirely offline. It only reads `~/.claude.json`, the transcripts and memory in `~/.claude/projects/`, and the `CLAUDE.md` files in your project folders. It **never** opens `.credentials.json`.
 
+## First run
+
+The first time you run `claudefetch` in a terminal, it lists the projects it found and asks:
+
+1. which ones to show (`1 3 5-7`, `all`, `none`, or Enter for your top 5)
+2. what to call each one (Enter keeps the folder name, so `~/clients/acme/app` can show up as `Secret App`)
+3. your handle for the title (e.g. your TikTok name)
+
+Projects you don't pick never show up, not even in `--json`. Your choices are saved to `~/.config/claudefetch/config.json`; run `claudefetch --setup` any time to change them.
+
 ## Safe to post
 
 The default output is made for screenshots, streams, and TikToks:
 
 - the title is `you@claude` (or `yourhandle@claude` with `--handle`), not your username and hostname
-- no real name, no email, no full paths: projects show only their folder name
+- no real name, no email, no full paths: projects show only the names you picked (or their folder name)
 - memory shows as note counts, never the note text
 - anything that still looks like an email address, API token, your username, or your hostname is redacted
 
@@ -40,6 +50,7 @@ claudefetch               # the fetch, safe to post
 claudefetch --handle rxvy # put your handle in the title
 claudefetch --full        # everything, incl. memory text (private!)
 claudefetch --short       # skip the model + project lists
+claudefetch --setup       # re-pick projects, names, and handle
 claudefetch --projects 10 # list more projects
 claudefetch --no-logo     # info only
 claudefetch --no-color
