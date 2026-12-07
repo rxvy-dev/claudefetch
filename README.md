@@ -14,7 +14,7 @@ It runs entirely offline. It only reads `~/.claude.json` and the transcripts in 
 ## Install
 
 ```sh
-git clone https://github.com/<you>/claudefetch
+git clone https://github.com/rxvy-dev/claudefetch
 cd claudefetch
 ./install.sh        # copies to ~/.local/bin/claudefetch
 ```
